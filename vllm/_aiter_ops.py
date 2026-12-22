@@ -439,6 +439,17 @@ def _rocm_aiter_fused_moe_impl(
         # Explicit MXFP4/MXFP8 activation dtype; requires AITER >= 0.1.29.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
 
+    if envs.VLLM_BATCH_INVARIANT and quant_type == QuantType.No:
+        # AITER's batch-invariant BF16 fused MoE (gfx942): a fixed-order
+        # reduction replaces the atomic adds, so a token's output bits do not
+        # depend on the rest of its batch. AITER raises NotImplementedError
+        # for dtypes, activations and shapes the mode does not cover.
+        extra_kwargs["deterministic"] = True
+        # The mode only accepts the preshuffled weight layout, which is how
+        # these weights are stored after loading.
+        w1.is_shuffled = True
+        w2.is_shuffled = True
+
     return fused_moe(
         hidden_states,
         w1,

@@ -715,6 +715,14 @@ class AiterUnquantizedExperts(AiterExperts):
     _AITER_QUANT_TYPE = AiterQuantType.NO
 
     @staticmethod
+    def _supports_batch_invariance() -> bool:
+        # AITER has a batch-invariant BF16 fused MoE on gfx942 only; see
+        # `_rocm_aiter_fused_moe_impl`.
+        from vllm.platforms.rocm import on_gfx942
+
+        return on_gfx942()
+
+    @staticmethod
     def is_supported_config(
         cls, moe_config, weight_key, activation_key, activation_format
     ):
