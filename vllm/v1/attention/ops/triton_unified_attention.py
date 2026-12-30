@@ -39,12 +39,46 @@ MAX_3D_QUERY_LEN = 8
 
 # RDNA launch tuning: TRITON_ATTN's launch configs for gfx1201 (RDNA4) and gfx1100
 # (RDNA3).
-is_gfx1201 = is_gfx1100 = False
+is_gfx1201 = is_gfx1100 = is_gfx942 = False
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_gfx1100, on_gfx1201
+    from vllm.platforms.rocm import on_gfx942, on_gfx1100, on_gfx1201
 
     is_gfx1201 = on_gfx1201()
     is_gfx1100 = on_gfx1100()
+    is_gfx942 = on_gfx942()
+
+# Batch-invariant launch on gfx942 (MI300X). BLOCK_M only sets how many query
+# rows one program takes; each row still reduces its keys tile by tile in the
+# same order. There, 32, 64 and 128 rows give a row the same bits (16 does
+# not), so a batch of short queries runs narrow programs and any other batch
+# wide ones, instead of 16 rows for every batch. Measured for 16-bit queries
+# and KV cache at padded head sizes up to 128.
+_BI_GFX942_BLOCK_M_NARROW = 32
+_BI_GFX942_BLOCK_M_WIDE = 128
+
+
+def _batch_invariant_block_m(
+    max_seqlen_q: int,
+    num_queries_per_kv: int,
+    head_size_padded: int,
+    q_element_size: int,
+    kv_element_size: int,
+) -> int | None:
+    """BLOCK_M for a batch-invariant launch, or None to keep the default."""
+    if not (is_batch_invariant and is_gfx942):
+        return None
+    if (
+        q_element_size != 2
+        or kv_element_size != 2
+        or head_size_padded > 128
+        or num_queries_per_kv > _BI_GFX942_BLOCK_M_NARROW
+        or num_queries_per_kv & (num_queries_per_kv - 1)
+    ):
+        return None
+    if max_seqlen_q * num_queries_per_kv <= _BI_GFX942_BLOCK_M_NARROW:
+        return _BI_GFX942_BLOCK_M_NARROW
+    return _BI_GFX942_BLOCK_M_WIDE
+
 
 # The tables are keyed by the padded head size (next power of 2), which the kernel's
 # tiles use: head_size 96 runs as 128, 192 as 256.
@@ -1354,6 +1388,16 @@ def unified_attention(
         if not is_xpu:
             tuned_prefill_tile = 128
         tuned_large_head = True
+
+    bi_block_m = _batch_invariant_block_m(
+        max_seqlen_q,
+        num_queries_per_kv,
+        head_size_padded,
+        q.element_size(),
+        k.element_size(),
+    )
+    if bi_block_m is not None:
+        BLOCK_M = bi_block_m
 
     BLOCK_Q = BLOCK_M // num_queries_per_kv
 
