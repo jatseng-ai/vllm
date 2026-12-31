@@ -2155,9 +2155,40 @@ def _fused_mla_dual_rms_norm_group_quant_fake(
     return q_out, q_scale, kv_normed
 
 
+# OPUS a16w16 kernels that give a row the same bits at any row count with K
+# split in two; the two differ only in tile size. For AITER releases without
+# the deterministic mode of `gemm_a16w16_opus`.
+_OPUS_A16W16_BATCH_INVARIANT_KERNELS = (
+    "opus_gemm_gfx942_splitk_legacy_512x64x128x64_2x4_16x16x16_0x0x0",
+    "opus_gemm_gfx942_splitk_legacy_512x128x128x64_2x4_16x16x16_0x0x0",
+)
+_OPUS_A16W16_SMALL_TILE_MAX_ROWS = 256
 # AITER addresses the rows of a launch and its fp32 split-K workspace (8 bytes
 # per output element) with 32 bits. One launch stays below this size.
 _OPUS_A16W16_MAX_LAUNCH_BYTES = 1 << 29
+
+
+@functools.cache
+def _opus_a16w16_batch_invariant_kids() -> tuple[int, int] | None:
+    """Ids of the kernel pair above in the installed AITER, None if it lacks
+    them."""
+    try:
+        from aiter.ops.opus import policy
+
+        cu_num = policy.get_cu_num()
+        kids = {}
+        for kid in policy.DEFAULT_COMPILED_KIDS_BY_NAMESPACE.get(
+            (policy.GFX942, cu_num), ()
+        ):
+            instance = policy.get_kernel_instance(
+                policy.GFX942, "a16w16", kid, cu_num=cu_num
+            )
+            if instance is not None:
+                kids[instance.name] = int(kid)
+        small, large = (kids[name] for name in _OPUS_A16W16_BATCH_INVARIANT_KERNELS)
+    except (ImportError, AttributeError, KeyError, TypeError):
+        return None
+    return small, large
 
 
 @functools.cache
@@ -2222,19 +2253,39 @@ def _rocm_aiter_gemm_a16w16_batch_invariant_impl(
     out_shape = (*x.shape[:-1], n)
     if x2d.shape[0] == 0:
         return x.new_empty(out_shape)
-    if not _opus_a16w16_has_deterministic_mode():
-        return None
-    # Asked with one row: the answer must not depend on the batch.
-    if not opus.gemm_a16w16_opus_deterministic_supported(
-        x2d[:1], weight, None, torch.bfloat16
-    ):
-        return None
+    if _opus_a16w16_has_deterministic_mode():
+        # Asked with one row: the answer must not depend on the batch.
+        if not opus.gemm_a16w16_opus_deterministic_supported(
+            x2d[:1], weight, None, torch.bfloat16
+        ):
+            return None
 
-    def launch(rows: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
-        result = opus.gemm_a16w16_opus(
-            rows, weight, None, torch.bfloat16, deterministic=True
-        )
-        return result if out is None else out.copy_(result)
+        def launch(rows: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+            result = opus.gemm_a16w16_opus(
+                rows, weight, None, torch.bfloat16, deterministic=True
+            )
+            return result if out is None else out.copy_(result)
+
+    else:
+        kids = _opus_a16w16_batch_invariant_kids()
+        # The kernels need N in whole 16s, whole pairs of 64-wide K tiles in
+        # each half of the split, and a weight they can address with 32 bits.
+        if kids is None or n % 16 or k % 256 or 2 * n * k > 0xFFFFFFFF:
+            return None
+
+        def launch(rows: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+            if out is None:
+                out = rows.new_empty((rows.shape[0], n))
+            small_tile = rows.shape[0] <= _OPUS_A16W16_SMALL_TILE_MAX_ROWS
+            opus.opus_gemm(
+                rows,
+                weight,
+                out,
+                kid=kids[0] if small_tile else kids[1],
+                family="a16w16",
+                split_k=2,
+            )
+            return out
 
     out = _opus_a16w16_launch_in_pieces(launch, x2d, n)
     # AITER's batch-invariant launch takes no bias.
@@ -3092,17 +3143,20 @@ class rocm_aiter_ops:
     @functools.cache
     def gemm_a16w16_is_batch_invariant(cls) -> bool:
         """Whether AITER's OPUS bf16 GEMM has a batch-invariant launch on this
-        GPU: gfx942, with the `deterministic` argument of `gemm_a16w16_opus`.
+        GPU: gfx942, with the `deterministic` argument of `gemm_a16w16_opus`
+        or, on AITER releases without it, a fixed split-K kernel pair.
         """
         from vllm.platforms.rocm import on_gfx942
 
-        if not (
-            cls.is_linear_enabled()
-            and on_gfx942()
-            and _opus_a16w16_has_deterministic_mode()
-        ):
+        if not (cls.is_linear_enabled() and on_gfx942()):
             return False
-        logger.info("Batch-invariant bf16 GEMM: AITER OPUS a16w16 (deterministic mode)")
+        if _opus_a16w16_has_deterministic_mode():
+            route = "deterministic mode"
+        elif _opus_a16w16_batch_invariant_kids() is not None:
+            route = "fixed split-K kernels"
+        else:
+            return False
+        logger.info("Batch-invariant bf16 GEMM: AITER OPUS a16w16 (%s)", route)
         return True
 
     @staticmethod
